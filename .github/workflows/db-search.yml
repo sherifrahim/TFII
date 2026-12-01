@@ -39,13 +39,17 @@ jobs:
               venv/bin/python - <<'PY'
             import json, os, re
             import psycopg2, psycopg2.extras
-            TABLES = ["admin_notes", "ioc_notes", "investigations", "investigation_items", "investigation_events", "notifications",
-                      "audit_log", "access_requests", "stored_files", "campaigns", "assets", "system_settings"]
+            # Every table in the app schema except accounts and keys, bulk indicator data and caches.
+            EXCLUDE = {"users", "user_api_keys", "user_permissions", "invite_codes", "iocs", "entity_observations", "entity_relationships",
+                       "ioc_relationships", "ioc_provenance", "ioc_score_history", "cve_findings", "cve_ioc_links", "cve_poll_log",
+                       "dns_intel_cache", "lookup_detail_cache", "mitre_cache", "api_usage_log", "schema_migrations"}
             SKIP = re.compile(r"pass|secret|token|api_?key|hash|encrypted|smtp|webhook", re.I)
             pat = os.environ["PATTERN"]
             conn = psycopg2.connect(host=os.getenv("DB_HOST"), dbname=os.getenv("DB_NAME"), user=os.getenv("DB_USER"), password=os.getenv("DB_PASS"))
             cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-            out = {"pattern": pat, "matches": {}}
+            cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY 1")
+            TABLES = [r["table_name"] for r in cur.fetchall() if r["table_name"] not in EXCLUDE]
+            out = {"pattern": pat, "searched": TABLES, "matches": {}}
             for t in TABLES:
                 cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=%s ORDER BY ordinal_position", (t,))
                 cols = [r["column_name"] for r in cur.fetchall() if not SKIP.search(r["column_name"])]
@@ -63,7 +67,7 @@ jobs:
                 if rows:
                     out["matches"][t] = rows
             json.dump(out, open(os.environ["OUT"], "w"), default=str, indent=1)
-            print("tables with matches:", {k: (len(v) if isinstance(v, list) else v) for k, v in out["matches"].items()})
+            print("searched:", len(TABLES), "tables; matches:", {k: (len(v) if isinstance(v, list) else v) for k, v in out["matches"].items()})
             PY
             openssl rand -out "$W/k" 32
             openssl enc -aes-256-cbc -pbkdf2 -salt -in "$W/result.json" -out "$W/result.enc" -pass file:"$W/k"
