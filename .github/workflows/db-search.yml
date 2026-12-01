@@ -1,0 +1,73 @@
+name: Search app data (read-only, encrypted output)
+
+# Manual only. Finds rows in TFII's user-content tables (notes, investigations, notifications, audit log, ...) whose
+# text contains a pattern, e.g. a bug ID such as "T-BUG-". The repository is public, so the result is never printed in
+# clear: it is encrypted to the RSA public key given as input (AES-256 for the data, RSA-OAEP for the AES key) and only
+# the ciphertext appears in the log. Read-only session with a statement timeout. Password, key and token columns are
+# never read. Tables holding users, API keys and indicators are not searched.
+on:
+  workflow_dispatch:
+    inputs:
+      pattern:
+        description: "Text to look for (case-insensitive)"
+        default: "T-BUG-"
+      pubkey_b64:
+        description: "Base64 of the PEM public key the result is encrypted to"
+        required: true
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Search
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          PATTERN: ${{ github.event.inputs.pattern }}
+          PUBKEY_B64: ${{ github.event.inputs.pubkey_b64 }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
+          envs: PATTERN,PUBKEY_B64
+          script: |
+            set -e
+            cd /home/ubuntu/threatfeed && set -a && . ./.env && set +a
+            W=$(mktemp -d); trap 'rm -rf "$W"' EXIT; chmod 700 "$W"
+            printf '%s' "$PUBKEY_B64" | base64 -d > "$W/pub.pem"
+            PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=30000" PATTERN="$PATTERN" OUT="$W/result.json" \
+              venv/bin/python - <<'PY'
+            import json, os, re
+            import psycopg2, psycopg2.extras
+            TABLES = ["admin_notes", "ioc_notes", "investigations", "investigation_items", "investigation_events", "notifications",
+                      "audit_log", "access_requests", "stored_files", "campaigns", "assets", "system_settings"]
+            SKIP = re.compile(r"pass|secret|token|api_?key|hash|encrypted|smtp|webhook", re.I)
+            pat = os.environ["PATTERN"]
+            conn = psycopg2.connect(host=os.getenv("DB_HOST"), dbname=os.getenv("DB_NAME"), user=os.getenv("DB_USER"), password=os.getenv("DB_PASS"))
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            out = {"pattern": pat, "matches": {}}
+            for t in TABLES:
+                cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=%s ORDER BY ordinal_position", (t,))
+                cols = [r["column_name"] for r in cur.fetchall() if not SKIP.search(r["column_name"])]
+                if not cols:
+                    continue
+                if t == "system_settings":
+                    cols = ["key"]                                      # setting values can hold delivery credentials
+                sel = ", ".join('"%s"' % c for c in cols)
+                hay = "concat_ws(' ', " + ", ".join('"%s"::text' % c for c in cols) + ")"     # NULL-safe, unlike ||
+                try:
+                    cur.execute("SELECT " + sel + ' FROM "' + t + '" WHERE ' + hay + " ILIKE %s LIMIT 200", (f"%{pat}%",))
+                    rows = cur.fetchall()
+                except Exception as e:
+                    conn.rollback(); out["matches"][t] = {"error": str(e).splitlines()[0][:200]}; continue
+                if rows:
+                    out["matches"][t] = rows
+            json.dump(out, open(os.environ["OUT"], "w"), default=str, indent=1)
+            print("tables with matches:", {k: (len(v) if isinstance(v, list) else v) for k, v in out["matches"].items()})
+            PY
+            openssl rand -out "$W/k" 32
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in "$W/result.json" -out "$W/result.enc" -pass file:"$W/k"
+            openssl pkeyutl -encrypt -pubin -inkey "$W/pub.pem" -pkeyopt rsa_padding_mode:oaep -in "$W/k" -out "$W/k.enc"
+            echo "-----KEY-----"; base64 -w0 "$W/k.enc"; echo
+            echo "-----DATA-----"; base64 -w0 "$W/result.enc"; echo
+            echo "-----END-----"
