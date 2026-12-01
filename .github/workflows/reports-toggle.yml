@@ -1,0 +1,54 @@
+name: Scheduled reports on or off (manual)
+
+# Manual only. Switches the daily brief and the weekly summary on or off in the production notification settings
+# (the same switches as Settings -> Notifications). Other alerts are left as they are. Prints only the on/off flags,
+# never the stored delivery settings (they can hold webhook URLs or passwords).
+on:
+  workflow_dispatch:
+    inputs:
+      daily:
+        description: "Daily brief"
+        type: choice
+        options: ["off", "on", "keep"]
+        default: "off"
+      weekly:
+        description: "Weekly summary"
+        type: choice
+        options: ["off", "on", "keep"]
+        default: "off"
+
+jobs:
+  toggle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update the settings
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          DAILY: ${{ github.event.inputs.daily }}
+          WEEKLY: ${{ github.event.inputs.weekly }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
+          envs: DAILY,WEEKLY
+          script: |
+            cd /home/ubuntu/threatfeed && set -a && . ./.env && set +a
+            DAILY="$DAILY" WEEKLY="$WEEKLY" venv/bin/python - <<'PY' 2>&1 | grep -v "^\[WARN\]\|DeprecationWarning\|scheduler"
+            import json, os
+            import main
+            conn = main.get_db_direct(); cur = conn.cursor()
+            cur.execute("SELECT value FROM system_settings WHERE key = %s", (main.NOTIF_SETTINGS_KEY,))
+            row = cur.fetchone()
+            s = json.loads(row[0]) if row else {}
+            flags = lambda d: {k: d.get(k, True if k != "enabled" else False) for k in ("enabled", "daily_enabled", "weekly_enabled")}
+            print("before:", flags(s))
+            for env, key in (("DAILY", "daily_enabled"), ("WEEKLY", "weekly_enabled")):
+                v = os.environ.get(env, "keep")
+                if v in ("on", "off"):
+                    s[key] = (v == "on")
+            cur.execute("INSERT INTO system_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        (main.NOTIF_SETTINGS_KEY, json.dumps(s)))
+            conn.commit(); conn.close()
+            print("after: ", flags(s))
+            PY
