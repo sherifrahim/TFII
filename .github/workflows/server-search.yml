@@ -1,0 +1,104 @@
+name: Search the server (read-only, encrypted output)
+
+# Manual only. Looks for a pattern (e.g. bug or ticket IDs) across the server: text files under the home and app
+# directories, the file store's listing, and every PostgreSQL database the app's role can open (all tables except
+# account and key tables, with password/key/token columns skipped). The repository is public, so the result is
+# encrypted to the RSA public key given as input and only ciphertext reaches the log. Nothing is changed.
+on:
+  workflow_dispatch:
+    inputs:
+      pattern:
+        description: "Extended regex to look for (case-insensitive)"
+        default: "TI-?BUG|T-?BUG|BUG-?0[0-9]"
+      pubkey_b64:
+        description: "Base64 of the PEM public key the result is encrypted to"
+        required: true
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Search
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          PATTERN: ${{ github.event.inputs.pattern }}
+          PUBKEY_B64: ${{ github.event.inputs.pubkey_b64 }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
+          envs: PATTERN,PUBKEY_B64
+          command_timeout: 15m
+          script: |
+            set -e
+            cd /home/ubuntu/threatfeed && set -a && . ./.env && set +a
+            W=$(mktemp -d); trap 'rm -rf "$W"' EXIT; chmod 700 "$W"
+            printf '%s' "$PUBKEY_B64" | base64 -d > "$W/pub.pem"
+            R="$W/report.txt"
+            {
+              echo "## pattern: $PATTERN"
+              echo "## 1. text files mentioning it (path:line: text, first 300 matches)"
+              sudo grep -rIniE --exclude-dir={node_modules,venv,.venv,.git,__pycache__,site-packages,.cache,.npm,proc,sys} \
+                   --exclude='*.min.js' --exclude='*.map' --exclude='*.lock' -m 20 "$PATTERN" \
+                   /home /opt /srv /var/www /etc/nginx /root 2>/dev/null | cut -c1-400 | head -300 || true
+              echo
+              echo "## 2. file names mentioning it anywhere under /home /opt /srv /var/www /root"
+              sudo find /home /opt /srv /var/www /root -xdev \( -name node_modules -o -name venv -o -name .git -o -name site-packages \) -prune -o \
+                   -type f -iregex ".*\(bug\|ticket\|issue\|report\|feedback\).*" -print 2>/dev/null | head -200 || true
+              echo
+              echo "## 3. TFII file store listing (uploads directory)"
+              UP="${UPLOAD_DIR:-/home/ubuntu/threatfeed/uploads}"; sudo ls -la "$UP" 2>/dev/null | head -100 || echo "(no $UP)"
+              echo
+              echo "## 4. databases visible on this server"
+              PGPASSWORD="$DB_PASS" psql -h "${DB_HOST:-localhost}" -U "$DB_USER" -d "$DB_NAME" -XAt -c "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY 1" 2>&1
+            } > "$R"
+            PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=60000" PATTERN="$PATTERN" OUT="$W/db.json" venv/bin/python - <<'PY' >> "$R" 2>&1
+            import json, os, re
+            import psycopg2, psycopg2.extras
+            SKIP_COL = re.compile(r"pass|secret|token|api_?key|hash|encrypted|smtp|webhook", re.I)
+            SKIP_TABLE = {"users", "user_api_keys", "invite_codes", "schema_migrations"}
+            pat = os.environ["PATTERN"]
+            base = dict(host=os.getenv("DB_HOST") or "localhost", user=os.getenv("DB_USER"), password=os.getenv("DB_PASS"))
+            c0 = psycopg2.connect(dbname=os.getenv("DB_NAME"), **base); k0 = c0.cursor()
+            k0.execute("SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1")
+            dbs = [r[0] for r in k0.fetchall()]; c0.close()
+            out = {}
+            for db in dbs:
+                try:
+                    conn = psycopg2.connect(dbname=db, **base)
+                except Exception as e:
+                    out[db] = {"cannot_connect": str(e).splitlines()[0][:160]}; continue
+                cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                cur.execute("""SELECT table_schema, table_name FROM information_schema.tables
+                               WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY 1, 2""")
+                for t in cur.fetchall():
+                    sch, tb = t["table_schema"], t["table_name"]
+                    if tb in SKIP_TABLE:
+                        continue
+                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s", (sch, tb))
+                    cols = [r["column_name"] for r in cur.fetchall() if not SKIP_COL.search(r["column_name"])]
+                    if tb == "system_settings":
+                        cols = [c for c in cols if c == "key"]
+                    if not cols:
+                        continue
+                    sel = ", ".join('"%s"' % c for c in cols)
+                    hay = "concat_ws(' ', " + ", ".join('"%s"::text' % c for c in cols) + ")"
+                    try:
+                        cur.execute("SELECT " + sel + ' FROM "' + sch + '"."' + tb + '" WHERE ' + hay + " ~* %s LIMIT 50", (pat,))
+                        rows = cur.fetchall()
+                    except Exception as e:
+                        conn.rollback(); out.setdefault(db, {})[f"{sch}.{tb}"] = {"error": str(e).splitlines()[0][:160]}; continue
+                    if rows:
+                        out.setdefault(db, {})[f"{sch}.{tb}"] = rows
+                conn.close()
+            print("\n## 5. database rows mentioning it")
+            print(json.dumps({"databases": dbs, "matches": out}, default=str, indent=1)[:200000])
+            PY
+            echo "report lines: $(wc -l < "$R")"
+            openssl rand -out "$W/k" 32
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in "$R" -out "$W/r.enc" -pass file:"$W/k"
+            openssl pkeyutl -encrypt -pubin -inkey "$W/pub.pem" -pkeyopt rsa_padding_mode:oaep -in "$W/k" -out "$W/k.enc"
+            echo "-----KEY-----"; base64 -w0 "$W/k.enc"; echo
+            echo "-----DATA-----"; base64 -w0 "$W/r.enc"; echo
+            echo "-----END-----"
