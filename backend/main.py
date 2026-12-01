@@ -7619,4 +7619,6 @@ INTEL_DEPS = _NS(   # module-level so tests can substitute the network fetchers
 _intel_api.register(app, INTEL_DEPS)
 import ai_api as _ai_api
 _ai_api.register(app, INTEL_DEPS)
+import bugreports as _bugreports
+_bugreports.register(app, INTEL_DEPS)
 

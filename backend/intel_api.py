@@ -1052,7 +1052,7 @@ def register(app, d):
     # ══════════════════════════════════════════════════════════════════════
     # NOTIFICATIONS (grouped, actionable)
     # ══════════════════════════════════════════════════════════════════════
-    SYSTEM_TYPES = {"connector_error", "system", "backup", "health"}
+    SYSTEM_TYPES = {"connector_error", "system", "backup", "health", "bug_report"}
 
     def _notif_route(n):
         meta = n.get("metadata") or {}

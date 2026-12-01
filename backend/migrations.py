@@ -166,6 +166,22 @@ MIGRATIONS = [
             service VARCHAR(30) NOT NULL, value TEXT NOT NULL, data JSONB NOT NULL, fetched_at TIMESTAMP DEFAULT NOW(),
             PRIMARY KEY (service, value))"""),
     ]),
+    (7, "bug_reports", [
+        # In-app bug reports. Numbering starts at 5 so references continue from TIBUG-001..004, which were filed by hand
+        # before the feature existed.
+        R("CREATE SEQUENCE IF NOT EXISTS bug_report_seq START WITH 5"),
+        R("""CREATE TABLE IF NOT EXISTS bug_reports (
+            id INTEGER PRIMARY KEY DEFAULT nextval('bug_report_seq'),
+            title TEXT NOT NULL, description TEXT DEFAULT '', expected TEXT DEFAULT '',
+            severity VARCHAR(10) NOT NULL DEFAULT 'medium', status VARCHAR(15) NOT NULL DEFAULT 'new',
+            page TEXT DEFAULT '', reporter_id VARCHAR(100), reporter_name VARCHAR(100), reporter_role VARCHAR(30),
+            diagnostics JSONB DEFAULT '{}', counts JSONB DEFAULT '{}', admin_note TEXT DEFAULT '',
+            created_at TIMESTAMP DEFAULT NOW(), updated_at TIMESTAMP DEFAULT NOW())"""),
+        R("ALTER SEQUENCE bug_report_seq OWNED BY bug_reports.id"),
+        R("""CREATE TABLE IF NOT EXISTS bug_report_screenshots (
+            report_id INTEGER PRIMARY KEY REFERENCES bug_reports(id) ON DELETE CASCADE, mime VARCHAR(20) NOT NULL, data BYTEA NOT NULL)"""),
+        O("CREATE INDEX IF NOT EXISTS idx_bug_reports_reporter ON bug_reports (reporter_id, created_at DESC)"),
+    ]),
 ]
 
 

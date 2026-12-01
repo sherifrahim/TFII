@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { API_BASE } from "../config";
+import { recordApi } from "./diagnostics";
 
 export const TOKEN_KEY = "tf_token";
 
@@ -12,7 +13,11 @@ export function getToken() {
 export async function api(path, opts = {}, token = getToken()) {
   const headers = { ...(opts.body instanceof FormData ? {} : { "Content-Type": "application/json" }), ...(opts.headers || {}) };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const r = await fetch(`${API_BASE}${path}`, { ...opts, headers });
+  const t0 = Date.now();
+  let r;
+  try { r = await fetch(`${API_BASE}${path}`, { ...opts, headers }); }
+  catch (e) { recordApi({ method: opts.method, path, status: 0, ms: Date.now() - t0 }); throw e; }
+  recordApi({ method: opts.method, path, status: r.status, ms: Date.now() - t0 });
   if (r.status === 401) {
     try { localStorage.removeItem(TOKEN_KEY); } catch {}
     window.location.reload();

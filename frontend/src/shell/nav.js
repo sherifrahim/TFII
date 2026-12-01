@@ -28,6 +28,7 @@ export const NAV = [
     { id: "connectors", label: "Connectors", icon: "plug", to: "/platform/connectors", match: p => p === "/platform/connectors", cap: "admin.panel" },
     { id: "usage", label: "API Usage", icon: "barChart", to: "/platform/api-usage", match: p => p === "/platform/api-usage", cap: "admin.panel" },
     { id: "users", label: "Users", icon: "users", to: "/platform/users", match: p => p === "/platform/users", cap: "admin.users" },
+    { id: "bugs", label: "Bug reports", icon: "bug", to: "/platform/bug-reports", match: p => p.startsWith("/platform/bug-reports"), cap: "admin.panel" },
     { id: "files", label: "Files", icon: "folder", to: "/platform/files", match: p => p === "/platform/files", root: true },
     { id: "settings", label: "Settings", icon: "settings", to: "/platform/settings", match: p => p === "/platform/settings" },
   ] },

@@ -55,6 +55,8 @@ The web app self-hosts the **Inter** and **JetBrains Mono** fonts via the `@font
 - Users' API keys are encrypted at rest (Fernet, `ENCRYPTION_KEY`). A key is decrypted only to make a request for its owner; the UI shows only the last four characters.
 - Passwords are stored as hashes.
 - Usage is recorded in your own database (API usage and an audit log) for the admin's benefit; none of it leaves your server.
+- Bug reports (TIBUG-xxx) are stored in your database and readable only by admins: the reporter's text, a screenshot of the page (unless they leave it out), recent console errors, API calls (method, path, status and timing; query values, bodies and headers are never recorded), and the clicks and page changes that led there (button labels only, never what was typed). Anything that looks like a token or key is removed in the browser and again on the server. Nothing is sent to any third party.
+- VirusTotal answers are cached by value for 24 hours (`provider_answer_cache`) so repeat lookups do not spend quota; the cache holds what VirusTotal said, not who asked.
 
 ## Things to review before you rely on this
 

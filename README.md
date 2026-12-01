@@ -68,6 +68,7 @@ Change it right away under Settings → Change Password. Free public feeds (Feod
 | **Workspace** | Investigations (tracked or untracked observables), notes, saved queries, Markdown report export. |
 | **OSINT toolkit** | IOC lookup (DNS / RDAP / Shodan), bulk lookup, URL decoder, safe-link extractor, redirect tracer, diff checker. |
 | **Ctrl+K** | Global search and command palette across everything above. |
+| **Bug reports** | Anyone can file a TIBUG from the account menu or Ctrl+K. A screenshot, recent errors, failed requests and the clicks that led there are attached automatically (never what was typed, never keys); only admins see reports, under Platform → Bug reports. |
 
 More detail on the data model, confidence and provenance: [docs/INTELLIGENCE_CORE.md](docs/INTELLIGENCE_CORE.md).
 

@@ -19,6 +19,7 @@ const ACTIONS = [
   { id: "cve-lookup", label: "Multi-source CVE lookup", icon: "shieldAlert", to: "/cve", query: { tab: "lookup" }, kw: "nvd epss kev" },
   { id: "query", label: "Build a KQL / SPL query", icon: "code", to: "/query", kw: "detection sentinel splunk" },
   { id: "advisory", label: "Generate advisory", icon: "megaphone", to: "/advisories", data: true, kw: "email brief" },
+  { id: "bug", label: "Report a bug", icon: "bug", event: "tf:bug", kw: "problem issue broken feedback tibug" },
 ];
 
 export default function CommandPalette({ onClose }) {
@@ -69,7 +70,9 @@ export default function CommandPalette({ onClose }) {
     if (egg) add("Secret", { key: `egg-${egg.key}`, icon: "sparkle", label: egg.label, meta: "easter egg", run: () => fireEgg(egg.effect) });
 
     ACTIONS.filter(a => (!a.data || hasData) && (!ql || a.label.toLowerCase().includes(ql) || a.kw.includes(ql)))
-      .forEach(a => add("Actions", { key: a.id, icon: a.icon, label: a.label, run: () => navigate(a.to, a.query) }));
+      .forEach(a => add("Actions", { key: a.id, icon: a.icon, label: a.label,
+        // an event fires once the palette has closed, so a bug report's screenshot does not show the palette
+        run: a.event ? () => setTimeout(() => window.dispatchEvent(new Event(a.event)), 200) : () => navigate(a.to, a.query) }));
     flatNav().filter(n => (!n.cap || can(n.cap)) && (!ql || n.label.toLowerCase().includes(ql)))
       .slice(0, ql ? 6 : 0).forEach(n => add("Go to", { key: `nav-${n.id}`, icon: n.icon, label: n.label, meta: n.sec, run: () => navigate(n.to) }));
     return out;

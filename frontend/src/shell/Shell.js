@@ -132,6 +132,7 @@ export default function Shell({ route, crumbs, children }) {
           )} items={[
             { label: "Settings", icon: "settings", onClick: () => navigate("/platform/settings") },
             { label: "API keys", icon: "key", onClick: () => window.dispatchEvent(new Event("tf:keys")) },
+            { label: "Report a bug", icon: "bug", onClick: () => window.dispatchEvent(new Event("tf:bug")) },
             "sep",
             { label: "Sign out", icon: "logout", onClick: logout, danger: true },
           ]} />

@@ -17,6 +17,8 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import { activeNav } from "./shell/nav";
 import { DemoLockedPage } from "./legacy/lazy";
 import { ApiKeysModal } from "./components/ApiKeys";
+import BugReportHost from "./components/BugReport";
+import { installDiagnostics } from "./lib/diagnostics";
 import { applyPrefs } from "./lib/prefs";
 
 import CommandCenter from "./pages/CommandCenter";
@@ -38,6 +40,7 @@ const platform = name => lazy(() => import("./pages/Platform").then(m => ({ defa
 const HealthPage = platform("HealthPage"), ConnectorsPage = platform("ConnectorsPage"), ApiUsagePage = platform("ApiUsagePage"),
   UsersPage = platform("UsersPage"), SettingsPage = platform("SettingsPage"), FilesPage = platform("FilesPage"),
   QueryPage = platform("QueryPage"), AdvisoriesPage = platform("AdvisoriesPage"), ReportsPage = platform("ReportsPage");
+const BugReportsPage = lazy(() => import("./pages/BugReports"));
 
 function Login({ onToken }) {
   const [tab, setTab] = useState("login");
@@ -148,6 +151,10 @@ function resolve(route, ctx) {
       if (b === "api-usage") return { crumbs: [P, { label: "API Usage" }], el: <ApiUsagePage /> };
       if (b === "users") return { crumbs: [P, { label: "Users" }], el: <UsersPage /> };
       if (b === "files") return { crumbs: [P, { label: "Files" }], el: <FilesPage /> };
+      if (b === "bug-reports") {
+        const ref = c ? decodeURIComponent(c) : null;
+        return { crumbs: [P, { label: "Bug reports", to: ref ? "/platform/bug-reports" : undefined }, ...(ref ? [{ label: ref }] : [])], el: <BugReportsPage refId={ref} /> };
+      }
       return { crumbs: [P, { label: "Settings" }], el: <SettingsPage query={q} /> };
     }
     default:
@@ -164,6 +171,7 @@ export default function Root() {
   const route = useRoute();
   const newVersion = useNewVersion();
   useEffect(() => installLinkGuard(), []);
+  useEffect(() => installDiagnostics(), []);
   useEffect(() => { applyPrefs(); }, []);
   useEffect(() => {
     const h = () => setShowKeys(true);
@@ -225,6 +233,7 @@ export default function Root() {
             </div></Callout>
           </div>
         )}
+        {me && <BugReportHost />}
         {showKeys && (
           <ApiKeysModal onClose={() => {
             setShowKeys(false);
