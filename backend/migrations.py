@@ -159,6 +159,13 @@ MIGRATIONS = [
         R("""CREATE TABLE IF NOT EXISTS user_ai_prefs (
             user_id VARCHAR(100) PRIMARY KEY, codecraft_model VARCHAR(100), updated_at TIMESTAMP DEFAULT NOW())"""),
     ]),
+    (6, "provider_answer_cache", [
+        # What an upstream provider (VirusTotal) said about a value, reused for a day so repeat lookups of untracked
+        # values do not spend users' free checks. Small: rows older than three days are pruned as new ones are written.
+        R("""CREATE TABLE IF NOT EXISTS provider_answer_cache (
+            service VARCHAR(30) NOT NULL, value TEXT NOT NULL, data JSONB NOT NULL, fetched_at TIMESTAMP DEFAULT NOW(),
+            PRIMARY KEY (service, value))"""),
+    ]),
 ]
 
 

@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from "react";
-import { api, apiJSON } from "../lib/api";
+import { api, apiJSON, downloadFile } from "../lib/api";
 import { detectType, refang } from "../lib/format";
 import { geoFacts, regionName } from "../lib/geo";
 import { openReport, MAX_REPORT_ITEMS, VERDICT_TONE, VERDICT_LABEL } from "../lib/report";
@@ -38,23 +38,31 @@ export function csvCell(cell) {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-export function resultsToCsv(rows) {
-  const headers = ["input", "refanged", "type", "verdict", "score", "reason", "location", "location_kind", "tld_registry_country", "org", "cloud_provider", "already_tracked"];
+// One table for every export of these results: the Excel workbook and (kept for scripts and tests) CSV.
+export function resultsToTable(rows) {
+  const headers = ["Input", "Indicator", "Type", "Verdict", "Score", "Reason", "Location", "Location kind", "TLD registry country", "Organisation", "Cloud provider", "Already tracked"];
   const lines = rows.map(r => [
     r.input, r.refanged, r.type, r.verdict, r.score || "", r.reason || "",
     (r.geo?.countries?.length ? r.geo.countries.map(c => c.name || regionName(c.code)).join(", ") : r.geo?.country) || "", r.geo?.kind || "",
     r.geo?.cctld_country_code ? regionName(r.geo.cctld_country_code) : "", r.geo?.org || "", r.geo?.cloud_provider || "", r.already_tracked ? "yes" : "no",
   ]);
-  return [headers, ...lines].map(row => row.map(csvCell).join(",")).join("\r\n");
+  return { headers, rows: lines };
 }
 
-function download(csv) {
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url; a.download = `tfii-bulk-lookup-${new Date().toISOString().slice(0, 10)}.csv`;
-  document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+export function resultsToCsv(rows) {
+  const t = resultsToTable(rows);
+  const names = ["input", "refanged", "type", "verdict", "score", "reason", "location", "location_kind", "tld_registry_country", "org", "cloud_provider", "already_tracked"];
+  return [names, ...t.rows].map(row => row.map(csvCell).join(",")).join("\r\n");
+}
+
+// A structured Excel workbook (bordered table, styled header, coloured verdicts) built by the server.
+async function downloadXlsx(results, label, toast) {
+  const t = resultsToTable(results);
+  const day = new Date().toISOString().slice(0, 10);
+  try {
+    await downloadFile("/export/xlsx", { ...t, title: `TFII bulk lookup${label ? ` (${label})` : ""}`, sheet: "Bulk lookup",
+      filename: `tfii-bulk-lookup-${day}`, status_column: "Verdict" }, `tfii-bulk-lookup-${day}.xlsx`);
+  } catch (e) { toast(e.message, "error"); }
 }
 
 function ProviderChips({ item }) {
@@ -239,7 +247,7 @@ export default function BulkLookup() {
             </div>
             <div className="row" style={{ gap: 8 }}>
               <SearchInput value={q} onChange={setQ} placeholder="Filter results…" style={{ width: 220 }} />
-              <Button size="sm" icon="download" onClick={() => download(resultsToCsv(results))}>Download CSV</Button>
+              <Button size="sm" icon="download" onClick={() => downloadXlsx(results, "", toast)}>Download Excel</Button>
             </div>
           </div>
 
@@ -274,7 +282,7 @@ export default function BulkLookup() {
             Detailed report{reportable.length > MAX_REPORT_ITEMS ? ` (first ${MAX_REPORT_ITEMS})` : reportable.length ? ` · ${reportable.length}` : ""}
           </Button>
           <Button icon="plus" loading={bulkAdding} onClick={addChosen}>Add to feed</Button>
-          <Button icon="download" onClick={() => download(resultsToCsv(chosen))}>CSV</Button>
+          <Button icon="download" onClick={() => downloadXlsx(chosen, `${chosen.length} selected`, toast)}>Excel</Button>
           <Button variant="ghost" onClick={() => setSel(new Set())}>Clear</Button>
         </div>
       )}

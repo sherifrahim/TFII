@@ -160,3 +160,18 @@ def _fresh_rate_limits(client):
     import main
     main.limiter.reset()
     yield
+
+
+@pytest.fixture(autouse=True)
+def _fresh_provider_cache(request):
+    """Provider answers are cached by value across users (that is the point of the cache); tests reuse values such as
+    evil.example with different fake answers, so each test starts with an empty cache."""
+    if "client" in request.fixturenames:
+        try:
+            c = _admin_conn(TEST_DB)
+            c.autocommit = True
+            c.cursor().execute("DELETE FROM provider_answer_cache")
+            c.close()
+        except Exception:  # noqa: BLE001 — table not there yet, or no database
+            pass
+    yield

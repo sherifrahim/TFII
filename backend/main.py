@@ -8,7 +8,7 @@ from urllib.parse import urlparse, urljoin
 
 from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -18,6 +18,7 @@ from pydantic import BaseModel
 import security
 import feeds
 import dbmaint
+import xlsx_export
 import keycheck
 import geo as geoloc
 import mailintel
@@ -2190,7 +2191,9 @@ async def vt_hash(h, conn=None, key: str = None, user_id: str = None):
     if conn: log_api_call(conn,"virustotal",h,False,user_id)
     async with httpx.AsyncClient(timeout=10) as c:
         r = await c.get(f"https://www.virustotal.com/api/v3/files/{h}", headers={"x-apikey":k})
-    if r.status_code == 404: return {"source":"VirusTotal","found":False,"vt_score":0}
+    if r.status_code == 404: return {"source":"VirusTotal","found":False,"vt_score":0,"note":"VirusTotal has no record of this hash."}
+    if r.status_code == 401: return {"source":"VirusTotal","error":"Invalid API key"}
+    if r.status_code == 429: return {"source":"VirusTotal","error":"Rate limit reached"}
     if r.status_code != 200: return {"source":"VirusTotal","error":f"HTTP {r.status_code}"}
     attrs = r.json().get("data",{}).get("attributes",{})
     stats = attrs.get("last_analysis_stats",{})
@@ -2415,6 +2418,40 @@ def _strip_details(results: dict) -> None:
 
 _VS_TYPES = ("IPv4", "IPv6", "Domain", "URL", "MD5", "SHA1", "SHA256")
 
+# A provider's answer about a value is the same whoever asks, so it is kept for CACHE_HOURS and reused. Without this a
+# value TFII does not track (a hash VirusTotal has never seen, say) was asked about again on every lookup and spent the
+# user's free daily checks each time, until lookups started coming back as "Daily quota ... reached" (TIBUG-003).
+def _provider_cached(conn, service: str, value: str):
+    if not conn:
+        return None
+    cur = conn.cursor()
+    try:
+        cur.execute("SAVEPOINT pcache")
+        cur.execute("""SELECT data FROM provider_answer_cache WHERE service = %s AND value = %s
+                       AND fetched_at > NOW() - (%s || ' hours')::interval""", (service, value, str(CACHE_HOURS)))
+        row = cur.fetchone()
+        cur.execute("RELEASE SAVEPOINT pcache")
+        return row[0] if row else None
+    except Exception:
+        cur.execute("ROLLBACK TO SAVEPOINT pcache")
+        return None
+
+def _provider_store(conn, service: str, value: str, data) -> None:
+    """Keep a real answer (found or not found). Errors, skips and quota refusals are never cached."""
+    if not conn or not isinstance(data, dict) or data.get("error") or data.get("skipped"):
+        return
+    cur = conn.cursor()
+    try:
+        cur.execute("SAVEPOINT pstore")
+        cur.execute("""INSERT INTO provider_answer_cache (service, value, data, fetched_at) VALUES (%s, %s, %s, NOW())
+                       ON CONFLICT (service, value) DO UPDATE SET data = EXCLUDED.data, fetched_at = NOW()""",
+                    (service, value, psycopg2.extras.Json(data)))
+        if secrets.randbelow(200) == 0:                       # keep the table small without a separate job
+            cur.execute("DELETE FROM provider_answer_cache WHERE fetched_at < NOW() - INTERVAL '3 days'")
+        cur.execute("RELEASE SAVEPOINT pstore")
+    except Exception:
+        cur.execute("ROLLBACK TO SAVEPOINT pstore")
+
 async def enrich(ioc_type: str, value: str, base: int, conn=None,
                  force: bool = False, existing: dict = None, user: dict = None, memo: dict = None, skip: tuple = ()) -> dict:
     if not force and existing and is_cache_fresh(existing):
@@ -2435,12 +2472,29 @@ async def enrich(ioc_type: str, value: str, base: int, conn=None,
     def get_key(svc):
         if conn and user:
             key, personal, quota = resolve_api_key(conn, svc, user)
+            if not key and quota:          # checks left but no platform key configured: nothing to use, not "quota reached"
+                quota = None
             return key, quota
         # fallback to platform key if no user context
         return PLATFORM_KEYS.get(svc, ""), None
 
     def quota_error(svc):
         return {"source": svc, "error": f"Daily quota of {DAILY_FREE_QUOTA} free checks reached. Add your personal {svc} API key in Settings to continue."}
+
+    async def vt_call(fn, v):
+        """VirusTotal for one value: a cached answer first (costs no quota), then the user's key or free checks.
+        `force` (an explicit refresh) skips the cached answer and replaces it with a fresh one."""
+        hit = None if force else _provider_cached(conn, "virustotal", v)
+        if hit is not None:
+            if conn:
+                log_api_call(conn, "virustotal", v, True, user_id)
+            return hit
+        key, quota = get_key("virustotal")
+        if not key:
+            return {"skipped": True} if quota is None else quota_error("VirusTotal")
+        r = await fn(v, conn, key, user_id)
+        _provider_store(conn, "virustotal", v, r)
+        return r
 
     # VirusSign runs alongside the other providers. With no key available anywhere it is left out entirely (not shown as skipped).
     vs_future = None
@@ -2453,10 +2507,9 @@ async def enrich(ioc_type: str, value: str, base: int, conn=None,
 
     try:
         if ioc_type in ("IPv4","IPv6"):
-            vt_key, vt_quota  = get_key("virustotal")
             ab_key, ab_quota  = get_key("abuseipdb")
             uh_key, uh_quota  = get_key("urlhaus")
-            vt_task = vt_ip(value, conn, vt_key, user_id) if vt_key else asyncio.sleep(0, result=({"skipped":True} if vt_quota is None else quota_error("VirusTotal")))
+            vt_task = vt_call(vt_ip, value)
             ab_task = abuseipdb_lookup(value, conn, ab_key, user_id) if ab_key else asyncio.sleep(0, result=({"skipped":True} if ab_quota is None else quota_error("AbuseIPDB")))
             # URLhaus /v1/host/ accepts IP addresses too, not just hostnames
             uh_task = urlhaus_host_lookup(value, conn, uh_key, user_id) if uh_key else asyncio.sleep(0, result=({"skipped":True} if uh_quota is None else quota_error("URLhaus")))
@@ -2468,9 +2521,8 @@ async def enrich(ioc_type: str, value: str, base: int, conn=None,
             if not isinstance(uh_r, Exception): results["urlhaus"] = uh_r
             else: results["urlhaus"] = {"source":"URLhaus","error":str(uh_r)}
         elif ioc_type == "Domain":
-            vt_key, vt_quota = get_key("virustotal")
             uh_key, uh_quota = get_key("urlhaus")
-            vt_task = vt_domain(value, conn, vt_key, user_id) if vt_key else asyncio.sleep(0, result=({"skipped":True} if vt_quota is None else quota_error("VirusTotal")))
+            vt_task = vt_call(vt_domain, value)
             uh_task = urlhaus_host_lookup(value, conn, uh_key, user_id) if uh_key else asyncio.sleep(0, result=({"skipped":True} if uh_quota is None else quota_error("URLhaus")))
             vt_r, uh_r = await asyncio.gather(vt_task, uh_task, return_exceptions=True)
             if not isinstance(vt_r, Exception): results["virustotal"] = vt_r
@@ -2478,9 +2530,8 @@ async def enrich(ioc_type: str, value: str, base: int, conn=None,
             if not isinstance(uh_r, Exception): results["urlhaus"] = uh_r
             else: results["urlhaus"] = {"source":"URLhaus","error":str(uh_r)}
         elif ioc_type == "URL":
-            vt_key, vt_quota = get_key("virustotal")
             uh_key, uh_quota = get_key("urlhaus")
-            vt_task = vt_url_lookup(value, conn, vt_key, user_id) if vt_key else asyncio.sleep(0, result=({"skipped":True} if vt_quota is None else quota_error("VirusTotal")))
+            vt_task = vt_call(vt_url_lookup, value)
             uh_task = urlhaus_url_lookup(value, conn, uh_key, user_id) if uh_key else asyncio.sleep(0, result=({"skipped":True} if uh_quota is None else quota_error("URLhaus")))
             vt_r, uh_r = await asyncio.gather(vt_task, uh_task, return_exceptions=True)
             if not isinstance(vt_r, Exception): results["virustotal"] = vt_r
@@ -2492,9 +2543,8 @@ async def enrich(ioc_type: str, value: str, base: int, conn=None,
             kind = mailintel.provider_kind(domain)
             mail = {"address": value, "local": local, "domain": domain, "provider_kind": kind}
             if kind is None:            # a free-mail or disposable domain says nothing: do not spend quota on it
-                vt_key, vt_quota = get_key("virustotal")
                 uh_key, uh_quota = get_key("urlhaus")
-                vt_task = _once(memo, ("vt", domain), lambda: vt_domain(domain, conn, vt_key, user_id)) if vt_key else asyncio.sleep(0, result=({"skipped":True} if vt_quota is None else quota_error("VirusTotal")))
+                vt_task = _once(memo, ("vt", domain), lambda: vt_call(vt_domain, domain))
                 uh_task = _once(memo, ("uh", domain), lambda: urlhaus_host_lookup(domain, conn, uh_key, user_id)) if uh_key else asyncio.sleep(0, result=({"skipped":True} if uh_quota is None else quota_error("URLhaus")))
             else:
                 vt_task = asyncio.sleep(0, result={"skipped": True})
@@ -2510,8 +2560,7 @@ async def enrich(ioc_type: str, value: str, base: int, conn=None,
             mail["signals"] = mailintel.signals(local, domain, kind, posture, mail["registration"])
             results["mail"] = mail
         elif ioc_type in ("MD5","SHA1","SHA256"):
-            vt_key, vt_quota = get_key("virustotal")
-            vt_r = await vt_hash(value, conn, vt_key, user_id) if vt_key else ({"skipped":True} if vt_quota is None else quota_error("VirusTotal"))
+            vt_r = await vt_call(vt_hash, value)
             if not isinstance(vt_r, Exception): results["virustotal"] = vt_r
         else:
             results["note"] = f"No enrichment for type {ioc_type}"
@@ -6413,36 +6462,127 @@ async def misp_pull(body: MISPPull, user=Depends(require_cap("ioc.import")), con
             results["errors"].append({"error":str(e)}); results["skipped"] += 1
     conn.commit(); return results
 
+_CSV_TYPES = {t.lower(): t for t in ("IPv4", "IPv6", "Domain", "URL", "MD5", "SHA1", "SHA256", "Email", "CVE", "Filename")}
+_CSV_TYPES.update({"ip": "IPv4", "ipv4-addr": "IPv4", "ipv6-addr": "IPv6", "hostname": "Domain", "domain-name": "Domain",
+                   "sha-1": "SHA1", "sha-256": "SHA256", "email-addr": "Email", "file": "Filename"})
+_TLPS = {"WHITE", "CLEAR", "GREEN", "AMBER", "AMBER+STRICT", "RED"}
+
+def _csv_row_to_ioc(row: dict) -> tuple:
+    """One CSV row -> (type, value, confidence, tlp, valid_days), or raise ValueError with a reason a person can act on."""
+    value = refang((row.get("value") or "").strip())
+    if not value:
+        raise ValueError("empty value")
+    raw_type = (row.get("type") or "").strip()
+    detected = detect_type(value)
+    if raw_type:
+        ioc_type = _CSV_TYPES.get(raw_type.lower())
+        if not ioc_type:
+            raise ValueError(f"unknown type '{raw_type[:30]}' (use one of: {', '.join(sorted(set(_CSV_TYPES.values())))})")
+    elif detected != "Unknown":
+        ioc_type = detected                                     # a blank type is filled in from the value
+    else:
+        raise ValueError("no type given and it could not be worked out from the value")
+    if not _valid_for_enrichment(ioc_type, value):
+        raise ValueError(f"'{value[:60]}' is not a valid {ioc_type}")
+    try:
+        confidence = max(0, min(100, int(float(row.get("confidence") or 75))))
+    except ValueError:
+        raise ValueError(f"confidence '{str(row.get('confidence'))[:20]}' is not a number from 0 to 100")
+    tlp = (row.get("tlp") or "AMBER").strip().upper()
+    if tlp not in _TLPS:
+        raise ValueError(f"unknown TLP '{tlp[:20]}' (use CLEAR, GREEN, AMBER, AMBER+STRICT or RED)")
+    try:
+        valid_days = max(1, min(3650, int(float(row.get("valid_days") or 90))))
+    except ValueError:
+        raise ValueError(f"valid_days '{str(row.get('valid_days'))[:20]}' is not a number of days")
+    return ioc_type, value, confidence, tlp, valid_days
+
 @app.post("/iocs/import/csv")
 async def import_csv(file: UploadFile = File(...), user=Depends(require_cap("ioc.import")), conn=Depends(get_db)):
     content = await file.read()
     if len(content) > 5 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="CSV too large (max 5MB).")
-    reader  = csv.DictReader(io.StringIO(content.decode("utf-8-sig")))
-    results = {"imported":0,"skipped":0,"errors":[]}; cur = conn.cursor()
-    for i, row in enumerate(reader):
-        if i >= MAX_IMPORT_ITEMS:
-            results["errors"].append({"row":i+2,"error":f"stopped at {MAX_IMPORT_ITEMS} rows"}); break
+    if (file.filename or "").lower().endswith(".xlsx") or content[:2] == b"PK":
         try:
-            ioc_type = row.get("type","").strip(); value = refang(row.get("value","").strip())
-            if not ioc_type or not value: results["skipped"] += 1; continue
-            defanged = defang(value, ioc_type); base_conf = int(row.get("confidence","75") or 75)
-            enrichment = await enrich(ioc_type, value, base_conf, conn)
+            rows = xlsx_export.read_rows(content)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"Cannot read the spreadsheet: {e}.")
+        return await _import_rows(rows, user, conn)
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="The file is not UTF-8 text. Save it as CSV (UTF-8) or .xlsx and try again.")
+    rows = [{(k or "").strip().lower(): v for k, v in r.items()} for r in csv.DictReader(io.StringIO(text))]
+    return await _import_rows(rows, user, conn)
+
+async def _import_rows(rows: list, user: dict, conn) -> dict:
+    # Refuse an oversized file up front, as the STIX import does. It used to import the first 1000 rows and report the
+    # rest as a single unexplained "1 errors" (TIBUG-001).
+    if len(rows) > MAX_IMPORT_ITEMS:
+        raise HTTPException(status_code=413, detail=f"The file has {len(rows):,} rows; the limit is {MAX_IMPORT_ITEMS:,} per import. "
+                                                    f"Split it into files of {MAX_IMPORT_ITEMS:,} rows or fewer.")
+    if rows and "value" not in rows[0]:
+        raise HTTPException(status_code=400, detail="No 'value' column. Columns: type, value, industry, tlp, confidence, description, tags, valid_days.")
+    results = {"imported": 0, "skipped": 0, "duplicates": 0, "rows": len(rows), "errors": []}
+    cur = conn.cursor(); seen = set()
+    for i, row in enumerate(rows):
+        line = row.pop("_row", None) or i + 2                    # CSV: the header is line 1; .xlsx rows carry their own number
+        try:
+            ioc_type, value, base_conf, tlp, valid_days = _csv_row_to_ioc(row)
+        except ValueError as e:
+            if str(e) == "empty value":
+                results["skipped"] += 1
+            else:
+                results["errors"].append({"row": line, "error": str(e)})
+            continue
+        key = (ioc_type, value.lower())
+        if key in seen:
+            results["duplicates"] += 1; continue
+        seen.add(key)
+        # "Every imported indicator is ... de-duplicated by value": one already in TFII is not added again.
+        cur.execute("SELECT 1 FROM iocs WHERE LOWER(value) = LOWER(%s) AND type = %s LIMIT 1", (value, ioc_type))
+        if cur.fetchone():
+            results["duplicates"] += 1; continue
+        cur.execute("SAVEPOINT csv_row")
+        try:
+            enrichment = await enrich(ioc_type, value, base_conf, conn, user=user)
             final_confidence = enrichment.get("calculated_confidence", base_conf)
             ioc_id = f"indicator--{uuid.uuid4()}"
-            tags = [t.strip() for t in row.get("tags","").split(",") if t.strip()]
-            valid_days = int(row.get("valid_days","90") or 90)
+            tags = [t.strip() for t in (row.get("tags") or "").split(",") if t.strip()]
             valid_until = datetime.now(timezone.utc) + timedelta(days=valid_days)
             cur.execute("""INSERT INTO iocs (id,type,value,value_defanged,industry,tlp,confidence,description,tags,created_by,enrichment,valid_until)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
-                (ioc_id,ioc_type,value,defanged,row.get("industry","General"),row.get("tlp","AMBER"),
-                 final_confidence,row.get("description",""),tags,user["id"],psycopg2.extras.Json(enrichment),valid_until))
-            if cur.rowcount > 0:
-                _note_ingest(conn, value, "CSV import", "import", user, enrichment)
-            audit(conn,"ADD",ioc_id,value,ioc_type,user); results["imported"] += 1
+                (ioc_id, ioc_type, value, defang(value, ioc_type), (row.get("industry") or "General").strip()[:50], tlp,
+                 final_confidence, (row.get("description") or "")[:2000], tags, user["id"], psycopg2.extras.Json(enrichment), valid_until))
+            _note_ingest(conn, value, "CSV import", "import", user, enrichment)
+            audit(conn, "ADD", ioc_id, value, ioc_type, user)
+            cur.execute("RELEASE SAVEPOINT csv_row")
+            results["imported"] += 1
         except Exception as e:
-            results["errors"].append({"row":i+2,"error":str(e)}); results["skipped"] += 1
+            cur.execute("ROLLBACK TO SAVEPOINT csv_row")
+            results["errors"].append({"row": line, "error": f"{type(e).__name__}: {str(e)[:160]}"})
+    results["errors"] = results["errors"][:200]
     conn.commit(); return results
+
+class XlsxExport(BaseModel):
+    headers: List[str]
+    rows: List[list]
+    title: Optional[str] = "TFII export"
+    sheet: Optional[str] = "Results"
+    filename: Optional[str] = "tfii-export"
+    status_column: Optional[str] = None
+
+@app.post("/export/xlsx")
+def export_xlsx(body: XlsxExport, user=Depends(get_current_user)):
+    """A table the page already holds (bulk lookup results, a selection) as a structured, bordered Excel workbook."""
+    try:
+        data = xlsx_export.build(body.headers, body.rows, title=body.title or "TFII export", sheet=body.sheet or "Results",
+                                 status_column=body.status_column)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", body.filename or "tfii-export").strip("-")[:80] or "tfii-export"
+    return Response(content=data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.xlsx"', "Cache-Control": "no-store"})
 
 @app.get("/stix/bundle")
 def stix_bundle(industry: Optional[str]=None, include_expired: bool=False,

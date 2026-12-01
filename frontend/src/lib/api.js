@@ -75,6 +75,24 @@ export function qs(params) {
   return s ? `?${s}` : "";
 }
 
+// POST a body and save what comes back as a file (e.g. an .xlsx the server built). Errors come back as readable text.
+export async function downloadFile(path, body, filename) {
+  let r;
+  try { r = await api(path, { method: "POST", body: JSON.stringify(body) }); }
+  catch { throw new ApiError("Cannot reach the TFII server.", 0); }
+  if (!r.ok) {
+    let detail = null;
+    try { const d = await r.json(); detail = typeof d.detail === "string" ? d.detail : null; } catch { /* not JSON */ }
+    throw new ApiError(detail || `Download failed (HTTP ${r.status})`, r.status);
+  }
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 export async function downloadJSON(path, filename) {
   const data = await apiJSON(path);
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });

@@ -459,7 +459,7 @@ export function ImportIocs() {
   return (
     <div className="page narrow">
       <PageHeader title="Import indicators" sub="Every imported indicator is normalised, enriched and de-duplicated by value." />
-      <Tabs value={tab} onChange={t => { setTab(t); setRes(null); }} tabs={[{ id: "stix", label: "STIX 2.1 bundle" }, { id: "taxii", label: "TAXII 2.1 poll" }, { id: "misp", label: "MISP pull" }, { id: "csv", label: "CSV upload" }]} />
+      <Tabs value={tab} onChange={t => { setTab(t); setRes(null); }} tabs={[{ id: "stix", label: "STIX 2.1 bundle" }, { id: "taxii", label: "TAXII 2.1 poll" }, { id: "misp", label: "MISP pull" }, { id: "csv", label: "CSV / Excel upload" }]} />
       <Panel>
         {tab === "stix" && <Field label="STIX bundle JSON"><textarea className="textarea mono" rows={12} value={stix} onChange={e => setStix(e.target.value)} placeholder='{"type":"bundle","spec_version":"2.1","objects":[…]}' /></Field>}
         {tab === "taxii" && <>
@@ -471,13 +471,31 @@ export function ImportIocs() {
           <Field label="MISP URL"><input className="input" value={misp.misp_url} onChange={e => setMisp({ ...misp, misp_url: e.target.value })} placeholder="https://misp.example.com" /></Field>
           <Field label="API key"><input className="input" type="password" value={misp.misp_key} onChange={e => setMisp({ ...misp, misp_key: e.target.value })} /></Field>
         </>}
-        {tab === "csv" && <Field label="CSV file" hint="Columns: type, value, industry, tlp, confidence, description, tags, valid_days"><input type="file" accept=".csv" onChange={e => setCsv(e.target.files[0])} /></Field>}
+        {tab === "csv" && <Field label="CSV or Excel file" hint="Columns: type, value, industry, tlp, confidence, description, tags, valid_days. Only value is required; a blank type is worked out from the value. Up to 1,000 rows per file."><input type="file" accept=".csv,.xlsx" onChange={e => setCsv(e.target.files[0])} /></Field>}
         <Button variant="primary" onClick={run} loading={busy} disabled={!ready}>Import</Button>
         {res && (res.error
           ? <Callout tone="error" style={{ marginTop: 14 }}>{res.error}</Callout>
-          : <Callout tone="ok" style={{ marginTop: 14 }}>Imported <strong>{res.imported}</strong> · skipped {res.skipped}{res.errors?.length ? ` · ${res.errors.length} errors` : ""}. <a className="link" href="#/iocs?sort=created">View in feed →</a></Callout>)}
+          : <ImportResult res={res} />)}
       </Panel>
     </div>
+  );
+}
+
+// What an import did, including which rows failed and why (a bare "1 errors" told nobody anything).
+export function ImportResult({ res }) {
+  const errs = res.errors || [];
+  const parts = [res.duplicates ? `${res.duplicates} already in TFII` : null, res.skipped ? `${res.skipped} blank` : null,
+    errs.length ? `${errs.length} ${errs.length === 1 ? "row" : "rows"} not imported` : null].filter(Boolean);
+  return (
+    <Callout tone={errs.length ? "warn" : "ok"} style={{ marginTop: 14 }}>
+      <div>Imported <strong>{res.imported}</strong>{res.rows != null ? ` of ${res.rows} rows` : ""}{parts.length ? ` · ${parts.join(" · ")}` : ""}. <a className="link" href="#/iocs?sort=created">View in feed →</a></div>
+      {errs.length > 0 && (
+        <ul className="small" style={{ margin: "8px 0 0", paddingLeft: 18 }} data-testid="import-errors">
+          {errs.slice(0, 10).map((e, i) => <li key={i}>{e.row != null ? `Row ${e.row}: ` : e.id ? `${e.id}: ` : ""}{e.error}</li>)}
+          {errs.length > 10 && <li className="faint">…and {errs.length - 10} more.</li>}
+        </ul>
+      )}
+    </Callout>
   );
 }
 
